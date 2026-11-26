@@ -215,6 +215,21 @@ not have them. Notes:
   in sync with the actual `PreviewRequest`/response schemas in `models.py` -
   it has gone stale at least once already (defaults drifted after tuning).
 
+- **`external_lidar` mode** (`gs_server/external_lidar.py`, added 2026-11-26): Object Scanner scans with the
+  external LiDAR (`images/`, ARKit `transforms.json`, `lidar_frames/<idx>_<unix_us>.txt`) -> coloured LiDAR
+  cloud (`output/lidar_pointcloud.ply`, `GET /jobs/{id}/pointcloud`, report at `/lidar_report`) and, unless
+  `lidar_config.train_gs` is false, GS on `inputs/lidar_dataset`. Non-obvious facts it relies on: `theta` in
+  the frames is the ELEVATION (x = tof*cos(th)*cos(ph), ..., z = tof*sin(th)); the old
+  `external_lidar_to_pointcloud.py` used the colatitude formula until 2026-11-24, so its August outputs are
+  wrong. The JPEGs carry EXIF orientation 6 but poses/intrinsics refer to the stored pixels - the mode skips
+  the EXIF normalisation and runs its own COLMAP on EXIF-free copies. The app's `transforms.json` is
+  column-major. Brush barely grows splats from a dense LiDAR init and the default floater/cluster filters
+  then delete the big splats of untextured walls outside LiDAR coverage, so this mode sets both filters off in
+  the job's `brush` config unless the client sets them. COLMAP option names differ by version
+  (`SiftExtraction.use_gpu` on the VM's 3.10, `FeatureExtraction.use_gpu` from 3.12) - detected at run time.
+  Tests: `python tests/test_external_lidar.py` (synthetic room, recovers the mount to <1 deg). Client:
+  `tools/client/submit_lidar_scan.py`.
+
 ## Known open issues (not yet solved)
 
 - **Validate a suspected artifact against a real photo before spending time

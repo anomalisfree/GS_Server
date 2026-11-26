@@ -47,6 +47,9 @@ class TrainingMode(str, Enum):
     POINTCLOUD_ONLY = "pointcloud_only"
     HYBRID_COLMAP_POINTCLOUD = "hybrid_colmap_pointcloud"
     HYBRID_KNOWN_POSES = "hybrid_known_poses"
+    # Object Scanner capture with the external LiDAR (images + ARKit transforms.json + lidar_frames/):
+    # coloured LiDAR point cloud, then optionally GS training. See external_lidar.py.
+    EXTERNAL_LIDAR = "external_lidar"
 
 
 class TrainingProgress(BaseModel):
@@ -139,7 +142,20 @@ class CreateJobRequest(BaseModel):
             "estimation), triangulate additional points via COLMAP and merge with the "
             "dataset's own points3d.ply — for scenes where COLMAP can't reliably estimate "
             "poses from images alone (e.g. low-texture surfaces) but accurate poses are "
-            "already known from another source (e.g. LiDAR/IMU tracking)"
+            "already known from another source (e.g. LiDAR/IMU tracking), "
+            "external_lidar = an Object Scanner capture with the external LiDAR (images + ARKit "
+            "transforms.json + lidar_frames/*.txt, from dataset_path or uploaded): builds a coloured LiDAR "
+            "point cloud (GET /jobs/{id}/pointcloud) and, unless lidar_config.train_gs is false, trains GS"
+        )
+    )
+    lidar_config: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description=(
+            "external_lidar only: train_gs (default true; false = stop after the coloured cloud), "
+            "init_points ('seen' = LiDAR points a camera saw, default; 'all' = every LiDAR point, unseen ones "
+            "coloured from their neighbours), min_range_m (0.3), max_range_m (none), rotation_samples (30000), "
+            "sweep_s_candidates, offset_s_candidates, sift_max_features (8192), min_registered_fraction (0.3), "
+            "sor_k (16), sor_std_ratio (2.5), colmap_min_track_length (3)"
         )
     )
     pointcloud_path: Optional[str] = Field(
@@ -186,6 +202,12 @@ class CreateJobRequest(BaseModel):
                         "total_steps": 30000,
                         "max_resolution": 1024
                     }
+                },
+                {
+                    "name": "GS_20261123_140527",
+                    "training_mode": "external_lidar",
+                    "dataset_path": "/data/datasets/GS_20261123_140527_raw",
+                    "lidar_config": {"train_gs": True}
                 }
             ]
         }

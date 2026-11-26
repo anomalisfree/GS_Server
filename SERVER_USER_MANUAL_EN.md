@@ -190,6 +190,9 @@ curl -o my_scene.ply http://<SERVER>:8080/jobs/$JOB/model
 ### 4.1 Decision tree
 
 ```
+Is it an Object Scanner scan made with the external LiDAR (has lidar_frames/)?
+└── YES ──▶ external_lidar   (coloured LiDAR cloud, then GS; section 4.4)
+
 Do you have ACCURATE camera poses from another source
 (LiDAR / IMU / SLAM, e.g. Leica BLK2GO)?
 │
@@ -215,6 +218,7 @@ Do you have ACCURATE camera poses from another source
 | `hybrid_colmap_pointcloud` | COLMAP estimates them | Photos + `points3d.ply` | yes (`/upload` + `/pointcloud`) | full (mapper) | after `/upload/complete` |
 | `pointcloud_only` | dataset's `transforms.json` | `dataset_path` on the server | **no**: files are already on the server | skipped | immediately on creation (`auto_start=true`) |
 | `hybrid_known_poses` | dataset's `transforms.json` (not re-estimated\*) | `dataset_path` on the server | **no**: files are already on the server | features + matching + triangulator only | immediately on creation (`auto_start=true`) |
+| `external_lidar` | COLMAP in the ARKit frame (ARKit where COLMAP fails) | Object Scanner scan with `lidar_frames/` | yes (`/upload` + `/scan_files`) or `dataset_path` | full SfM (own run) | after `/upload/complete`, or on creation with `dataset_path` |
 
 \* except for the optional selective bundle adjustment, see [section 9.3](#93-colmap_config).
 
@@ -242,7 +246,39 @@ it only:
 
 This is the only mode whose result can be better than either source alone, and in which poses never "drift".
 
-### 4.4 Backward compatibility
+### 4.4 `external_lidar`: Object Scanner scans with the external LiDAR
+
+For a scan the app recorded with the external LiDAR attached (`images/`, ARKit `transforms.json`,
+`lidar_frames/*.txt`). The server builds a **coloured LiDAR point cloud** and, unless
+`lidar_config.train_gs` is `false`, trains a GS model on top of it. Steps (`gs_server/external_lidar.py`):
+
+1. COLMAP SfM on EXIF-free copies of the frames (the poses refer to the stored landscape pixels; the
+   JPEGs' EXIF rotation is ignored everywhere, the EXIF normalisation of the photo modes is skipped).
+2. Poses: COLMAP's, moved into the ARKit frame (metres, gravity +Y) by a similarity fit; frames COLMAP
+   did not register get their ARKit pose plus the interpolated COLMAP-ARKit offset. Below 30 % registered
+   frames the ARKit poses are used as they are.
+3. LiDAR -> camera calibration from the data: each LiDAR point is placed with the camera pose at its own
+   capture time (deskew), the mount's rotation is found by a voxel-count search, then rotation, lever arm
+   and clock offset are refined point-to-plane. No calibration file is needed.
+4. All LiDAR points placed, outliers removed, each point coloured with the depth-tested, distance-weighted
+   mean of the frames that see it.
+5. `output/lidar_pointcloud.ply` + `output/lidar_report.json` (GET `/jobs/{id}/pointcloud`,
+   `/jobs/{id}/lidar_report`) - available at ~45 % progress, while GS training may still run.
+6. GS (default): a dataset with the undistorted frames, the LiDAR points the cameras saw plus COLMAP's sparse
+   points and overexposure masks is written to `inputs/lidar_dataset`; Brush trains on it. The post-training
+   needle/cluster filters are **off by default in this mode** (they deleted the large splats of white walls
+   and ceilings outside LiDAR coverage: 27.1 -> 13.9 dB on GS_20261123); set `floater_filter_enabled` /
+   `cluster_filter_enabled` in `brush_config` to turn them back on.
+
+Input: `dataset_path` = a scan folder on the server (auto-starts on creation), or upload: images to
+`/upload`, `transforms.json` + the `.txt` frames to `/scan_files`, then `/upload/complete`. Options:
+[section 9.5](#95-lidar_config). Client script: `tools/client/submit_lidar_scan.py`.
+
+Measured on the production VM (2026-11-26): GS_20261123 (230 frames, 45 LiDAR frames): cloud 1.38 M points,
+sharpness 0.65 cm, cloud after 11.4 min, GS model (1.29 M splats) 31 min later, 27.7 dB on its training views;
+GS_20260805 (114 frames, 111 LiDAR frames, HTTP upload, cloud only): 2.33 M points, 1.52 cm, cloud after 17 min.
+
+### 4.5 Backward compatibility
 
 If `training_mode` is not given, the server chooses it like this: `skip_colmap=true` → `pointcloud_only`,
 otherwise → `colmap_images`.
@@ -430,11 +466,14 @@ Upload    POST   /jobs/{id}/upload                   photos in a batch (field "f
           POST   /jobs/{id}/upload/complete          "upload finished"
           POST   /jobs/{id}/pointcloud               whole points3d.ply
           POST   /jobs/{id}/pointcloud/chunk         points3d.ply in chunks
+          POST   /jobs/{id}/scan_files               external_lidar: transforms.json + lidar_frames/*.txt
 
 Download  GET    /jobs/{id}/model                    final model (.ply)
           GET    /jobs/{id}/model/info               model metadata
           GET    /jobs/{id}/exports                  all .ply exports
           GET    /jobs/{id}/exports/{filename}       one specific export
+          GET    /jobs/{id}/pointcloud               external_lidar: coloured LiDAR cloud (.ply)
+          GET    /jobs/{id}/lidar_report             external_lidar: calibration and quality numbers (JSON)
 
 Preview   POST   /jobs/{id}/preview                  start rendering a video
           GET    /jobs/{id}/preview                  render status
@@ -1005,6 +1044,32 @@ For `hybrid_known_poses` only.
 | `person_mask_dilate_px` | 25 | Dilation of a person mask (px), to cover halo and shadow |
 
 ---
+
+### 9.5 `lidar_config`
+
+For `external_lidar` only (top-level field of `POST /jobs`).
+
+| Key | Default | Description |
+|---|---|---|
+| `train_gs` | `true` | `false`: the job completes after the coloured cloud (no GS model; `/model` returns 404) |
+| `init_points` | `"seen"` | GS initialisation: LiDAR points some frame saw; `"all"`: every LiDAR point, unseen ones coloured from their 8 nearest neighbours (GS_20260805: +0.2 dB for twice the size) |
+| `min_range_m` / `max_range_m` | 0.3 / none | LiDAR range gate (metres) |
+| `rotation_samples` | 30000 | global search grid for the LiDAR mount rotation |
+| `sweep_s_candidates` | [0.3, 0.46, 0.6] | LiDAR sweep durations tried for the deskew |
+| `offset_s_candidates` | [-0.2 ... 0.2] | LiDAR clock offsets tried (refined afterwards) |
+| `sift_max_features` | 8192 | COLMAP SIFT features per frame |
+| `min_registered_fraction` | 0.3 | below this share of COLMAP-registered frames, ARKit poses are used |
+| `sor_k` / `sor_std_ratio` | 16 / 2.5 | statistical outlier removal of the LiDAR cloud |
+| `colmap_min_track_length` | 3 | COLMAP sparse points added to the GS initialisation |
+
+`colmap_config.matcher_type` (default: exhaustive up to 400 frames, sequential above), `max_image_size`
+and `use_gpu` apply to the SfM step; `hybrid_config.overexposure_mask_enabled` / `init_scale_clamp_enabled`
+apply to the GS dataset.
+
+`lidar_report.json` holds: frames and LiDAR frames used, LiDAR time coverage of the capture, pose source and
+COLMAP-vs-ARKit agreement (cm, deg), the LiDAR->camera matrix, lever arm, clock offset and sweep, cloud
+sharpness with and without deskew (median / p90 distance from a point to the surface of the other frames'
+points), point counts and the share coloured from the photos.
 
 ## 10. Post-processing: floater filters
 

@@ -144,6 +144,10 @@ async def create_job(
 
     training_mode = _resolve_training_mode(request.training_mode, request.skip_colmap)
 
+    if training_mode == TrainingMode.EXTERNAL_LIDAR and request.dataset_path and not (
+            Path(request.dataset_path) / "transforms.json").exists():
+        raise HTTPException(status_code=400, detail=f"external_lidar: no transforms.json in dataset_path {request.dataset_path} on the server")
+
     job = await job_manager.create_job(
         name=request.name,
         colmap_config=request.colmap_config,
@@ -153,12 +157,14 @@ async def create_job(
         pointcloud_path=request.pointcloud_path,
         skip_colmap=request.skip_colmap,
         dataset_path=request.dataset_path,
-        auto_start=request.auto_start
+        auto_start=request.auto_start,
+        lidar_config=request.lidar_config
     )
 
     if (
         request.auto_start
-        and training_mode in (TrainingMode.POINTCLOUD_ONLY, TrainingMode.HYBRID_KNOWN_POSES)
+        and training_mode in (TrainingMode.POINTCLOUD_ONLY, TrainingMode.HYBRID_KNOWN_POSES,
+                              TrainingMode.EXTERNAL_LIDAR)
         and request.dataset_path
     ):
         await job_manager.start_processing(job.job_id)
@@ -478,6 +484,59 @@ async def upload_pointcloud_chunk(
     }
 
 
+@app.post("/jobs/{job_id}/scan_files", tags=["Upload"])
+async def upload_scan_files(
+    job_id: str,
+    files: List[UploadFile] = File(..., description=(
+        "external_lidar scan files: transforms.json, the LiDAR frames (<idx>_<unix_us>.txt, as in the scan's "
+        "lidar_frames/ folder) and optionally points.ply / lidar_frames.csv. Send the frames in batches of "
+        "20-50; images go to /jobs/{id}/upload as usual."))
+):
+    """Upload the non-image files of an external-LiDAR scan (external_lidar mode)."""
+    job_manager = get_job_manager()
+    job = await job_manager.get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    if job.status not in [JobStatus.PENDING, JobStatus.UPLOADING]:
+        raise HTTPException(status_code=400, detail="Job is not accepting uploads")
+    if job.config.get("training_mode") != TrainingMode.EXTERNAL_LIDAR.value:
+        raise HTTPException(status_code=400, detail="scan_files is only for training_mode=external_lidar")
+    if job.config.get("dataset_path"):
+        # the job reads its scan from the server folder and may already be queued: an upload here would
+        # switch it to 'uploading', and the worker skips jobs in that status
+        raise HTTPException(status_code=400, detail="This job reads its scan from dataset_path; scan_files is for uploaded scans")
+
+    scan_dir = job.job_dir / "inputs" / "scan"
+    (scan_dir / "lidar_frames").mkdir(parents=True, exist_ok=True)
+    saved, skipped = {"transforms": 0, "lidar_frames": 0, "other": 0}, []
+    for file in files:
+        name = Path(file.filename or "").name
+        stem, ext = Path(name).stem, Path(name).suffix.lower()
+        if name == "transforms.json":
+            dest, kind = scan_dir / name, "transforms"
+        elif ext == ".txt" and "_" in stem and stem.split("_")[-1].isdigit():
+            dest, kind = scan_dir / "lidar_frames" / name, "lidar_frames"
+        elif name in ("points.ply", "lidar_frames.csv"):
+            dest, kind = scan_dir / name, "other"
+        else:
+            skipped.append(name)
+            continue
+        async with aiofiles.open(dest, "wb") as f:
+            while chunk := await file.read(1024 * 1024):
+                await f.write(chunk)
+        saved[kind] += 1
+
+    await job_manager.update_job_progress(
+        job_id, status=JobStatus.UPLOADING,
+        message=f"Scan files uploaded: {saved['lidar_frames']} LiDAR frames this batch")
+    return {
+        "saved": saved,
+        "skipped": skipped,
+        "has_transforms": (scan_dir / "transforms.json").exists(),
+        "total_lidar_frames": len(list((scan_dir / "lidar_frames").glob("*.txt"))),
+    }
+
+
 @app.post("/jobs/{job_id}/upload/complete", tags=["Upload"])
 async def complete_upload(job_id: str):
     """Завершить загрузку и начать обработку"""
@@ -494,10 +553,17 @@ async def complete_upload(job_id: str):
     images = [f for f in images_dir.glob('*') if f.suffix.lower() in allowed_extensions]
     images_count = len(images)
     total_size = sum(f.stat().st_size for f in images)
-    
+
     if images_count == 0:
         raise HTTPException(status_code=400, detail="No images uploaded")
-    
+
+    if job.config.get("training_mode") == TrainingMode.EXTERNAL_LIDAR.value and not job.config.get("dataset_path"):
+        scan_dir = job.job_dir / "inputs" / "scan"
+        if not (scan_dir / "transforms.json").exists():
+            raise HTTPException(status_code=400, detail="external_lidar: upload transforms.json via /jobs/{id}/scan_files first")
+        if not any((scan_dir / "lidar_frames").glob("*.txt")):
+            raise HTTPException(status_code=400, detail="external_lidar: upload the lidar_frames/*.txt files via /jobs/{id}/scan_files first")
+
     await job_manager.mark_upload_complete(job_id, images_count, total_size)
     
     return {
@@ -579,6 +645,37 @@ async def download_model(job_id: str):
     )
 
 
+@app.get("/jobs/{job_id}/pointcloud", tags=["Download"])
+async def download_pointcloud(job_id: str):
+    """external_lidar: the coloured LiDAR point cloud (binary PLY, x/y/z float + red/green/blue uchar,
+    metres, ARKit world with gravity +Y; points no camera saw are grey). Available as soon as that stage
+    is done, while GS training may still be running."""
+    job_manager = get_job_manager()
+    job = await job_manager.get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    path = (job.config.get("outputs") or {}).get("lidar_pointcloud")
+    if not path or not Path(path).exists():
+        raise HTTPException(status_code=404, detail="Point cloud not ready (external_lidar jobs only)")
+    return FileResponse(path, filename=f"{job.name}_lidar_pointcloud.ply", media_type="application/octet-stream")
+
+
+@app.get("/jobs/{job_id}/lidar_report", tags=["Download"])
+async def get_lidar_report(job_id: str):
+    """external_lidar: calibration and quality numbers (LiDAR->camera transform, clock offset, sweep,
+    cloud sharpness, COLMAP vs ARKit pose agreement, point counts)."""
+    job_manager = get_job_manager()
+    job = await job_manager.get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    path = (job.config.get("outputs") or {}).get("lidar_report")
+    if not path or not Path(path).exists():
+        raise HTTPException(status_code=404, detail="Report not ready (external_lidar jobs only)")
+    async with aiofiles.open(path, "r", encoding="utf-8") as f:
+        import json as _json
+        return _json.loads(await f.read())
+
+
 @app.get("/jobs/{job_id}/model/info", response_model=ModelInfo, tags=["Download"])
 async def get_model_info(job_id: str, http_request: Request):
     """Получить информацию о модели"""
@@ -590,7 +687,9 @@ async def get_model_info(job_id: str, http_request: Request):
     
     if job.status != JobStatus.COMPLETED:
         raise HTTPException(status_code=400, detail="Training not completed")
-    
+    if not job.model_path:
+        raise HTTPException(status_code=404, detail="This job produced no GS model (external_lidar with train_gs=false: see /jobs/{id}/pointcloud)")
+
     training = job.progress.training
     
     return ModelInfo(

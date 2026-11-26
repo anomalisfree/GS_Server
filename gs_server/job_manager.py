@@ -214,12 +214,20 @@ class JobManager:
         skip_colmap: bool = False,
         dataset_path: Optional[str] = None,
         auto_start: bool = True,
-        hybrid_config: Optional[dict] = None
+        hybrid_config: Optional[dict] = None,
+        lidar_config: Optional[dict] = None
     ) -> Job:
         """Create a new job"""
         job_id = str(uuid.uuid4())
         now = datetime.utcnow()
-        
+        brush_config = dict(brush_config or {})
+        if training_mode == TrainingMode.EXTERNAL_LIDAR:
+            # The post-training needle/cluster filters delete the large splats that carry white walls,
+            # ceilings and windows outside LiDAR coverage (GS_20261123: 27.1 -> 13.9 dB). Off for this
+            # mode unless the client sets them; visible in the job's config.
+            brush_config.setdefault("floater_filter_enabled", False)
+            brush_config.setdefault("cluster_filter_enabled", False)
+
         job = Job(
             job_id=job_id,
             name=name,
@@ -229,8 +237,9 @@ class JobManager:
             updated_at=now,
             config={
                 "colmap": colmap_config or {},
-                "brush": brush_config or {},
+                "brush": brush_config,
                 "hybrid_known_poses": hybrid_config or {},
+                "lidar": lidar_config or {},
                 "training_mode": training_mode.value,
                 "pointcloud_path": pointcloud_path,
                 "skip_colmap": skip_colmap,
@@ -527,12 +536,14 @@ class JobManager:
         from .brush_runner import BrushRunner
         from .mask_generator import MaskGenerator
         from .known_pose_triangulation import KnownPoseTriangulator
+        from .external_lidar import ExternalLidarProcessor
         from .utils import normalize_exif_orientation
 
         colmap = ColmapRunner(self)
         brush = BrushRunner(self)
         mask_gen = MaskGenerator(self)
         known_pose_triangulator = KnownPoseTriangulator(self)
+        external_lidar = ExternalLidarProcessor(self)
         masking_enabled = get_config().masking.enabled
         
         while True:
@@ -558,8 +569,11 @@ class JobManager:
                                 else TrainingMode.COLMAP_IMAGES
                             )
 
+                        # external_lidar runs its own COLMAP on EXIF-free copies: the ARKit poses refer
+                        # to the stored pixels, so the EXIF normalisation below must not touch them.
                         skip_colmap = training_mode in (
-                            TrainingMode.POINTCLOUD_ONLY, TrainingMode.HYBRID_KNOWN_POSES
+                            TrainingMode.POINTCLOUD_ONLY, TrainingMode.HYBRID_KNOWN_POSES,
+                            TrainingMode.EXTERNAL_LIDAR
                         )
                         prepared_dataset_path = job.config.get("dataset_path")
                         pointcloud_path = job.config.get("pointcloud_path")
@@ -599,6 +613,12 @@ class JobManager:
                         if job.status in [JobStatus.UPLOADED, JobStatus.PENDING]:
                             if training_mode == TrainingMode.HYBRID_KNOWN_POSES:
                                 ok = await known_pose_triangulator.run(job, Path(prepared_dataset_path))
+                                if not ok:
+                                    continue
+                            elif training_mode == TrainingMode.EXTERNAL_LIDAR:
+                                # leaves the job COLMAP_DONE with a training dataset, or COMPLETED
+                                # when lidar_config.train_gs is false (cloud only)
+                                ok = await external_lidar.run(job)
                                 if not ok:
                                     continue
                             elif skip_colmap:

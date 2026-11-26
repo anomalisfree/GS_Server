@@ -22,7 +22,9 @@ space directly. The approach:
      but its *relative* motion over a short capture is usually metrically sane)
      and rescaling the whole COLMAP reconstruction by the median ratio.
   3. Parse each LiDAR frame's local (tof, theta, phi) into local Cartesian points
-     (standard physics colatitude/azimuth convention - validated by inspection),
+     (theta = ELEVATION above the sensor's x-y plane, phi = azimuth; see
+     parse_lidar_frame - until 2026-11-24 this used the colatitude formula, which
+     bends every frame, so outputs made before that date are wrong),
      interpolate the (now-metric) COLMAP camera pose at that frame's timestamp
      (SLERP rotation + lerp translation), and place the frame naively as if the
      LiDAR were co-located with the camera.
@@ -57,7 +59,17 @@ def parse_lidar_frame(path: Path, max_range: float = None) -> np.ndarray:
     compact, enclosed, highly reflective metal corridor with no plausible 15-20m+
     sightline - a "far cluster" of points at 15-22m (vs. a dense 1.3-9.5m cluster
     matching the room's real scale) is almost certainly a multipath/reflection
-    artifact off the metal surfaces, not real geometry."""
+    artifact off the metal surfaces, not real geometry.
+
+    Convention: theta is the ELEVATION angle (0 = the sensor's x-y plane, pi/2 = its
+    +z axis), phi the azimuth: x = tof*cos(theta)*cos(phi), y = tof*cos(theta)*sin(phi),
+    z = tof*sin(theta). The files hold theta in ~0.94-1.57 rad, i.e. a ~72 deg cone around
+    +z, which is the direction the sensor looks (on GS_20261123_140527 it points the same way
+    as the phone camera). Checked on GS_20261123_140527: with this formula 52-66 % of a single
+    frame lies in its 3 largest planes (2 cm tolerance); with the colatitude formula used here
+    before 2026-11-24 (x = tof*sin(theta)*cos(phi), ..., z = tof*cos(theta)) only 23-32 %, the
+    floor and walls come out curved and ICP between frames gives inconsistent motion.
+    Points are returned in file order, which is the scan (time) order within the frame."""
     tof, theta, phi = [], [], []
     with open(path) as f:
         lines = f.readlines()
@@ -73,9 +85,9 @@ def parse_lidar_frame(path: Path, max_range: float = None) -> np.ndarray:
     if max_range is not None:
         keep = tof <= max_range
         tof, theta, phi = tof[keep], theta[keep], phi[keep]
-    x = tof * np.sin(theta) * np.cos(phi)
-    y = tof * np.sin(theta) * np.sin(phi)
-    z = tof * np.cos(theta)
+    x = tof * np.cos(theta) * np.cos(phi)
+    y = tof * np.cos(theta) * np.sin(phi)
+    z = tof * np.sin(theta)
     return np.stack([x, y, z], axis=1)
 
 

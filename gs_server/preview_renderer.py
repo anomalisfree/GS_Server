@@ -284,7 +284,7 @@ def load_job_camera_frames(job) -> list:
     trained (see module docstring for why this differs by training_mode)."""
     training_mode = job.config.get("training_mode", "colmap_images")
 
-    if training_mode in ("pointcloud_only", "hybrid_known_poses"):
+    if training_mode in ("pointcloud_only", "hybrid_known_poses", "external_lidar"):
         dataset_path = job.config.get("dataset_path")
         if not dataset_path:
             raise PreviewError(f"Job has no dataset_path recorded for mode {training_mode}")

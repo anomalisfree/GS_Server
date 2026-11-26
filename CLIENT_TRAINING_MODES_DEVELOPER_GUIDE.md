@@ -629,3 +629,55 @@ rather than clustering wherever the operator moved slowly or lingered.
 - Small `count` (4-8): a handful of maximally-different overview angles - good for a "pick your starting view" gallery.
 - Larger `count` (20-50): denser coverage, still spread out - useful if you want to let a user scrub through more fine-grained angle options.
 - `count` above the job's actual number of registered frames just returns all of them (no duplicates, no error).
+
+## 14. External LiDAR scans: `external_lidar` (added 2026-11-26)
+
+For scans the Object Scanner app records with the external LiDAR attached. The client sends the scan as it
+is on the device; the server builds a **coloured LiDAR point cloud** and, by default, a GS model.
+
+### 14.1 What the client sends
+
+| What | Where | Notes |
+|---|---|---|
+| `images/frame_*.jpg` | `POST /jobs/{id}/upload` (field `files`, 20-50 per request) | as saved, EXIF included (the server ignores the EXIF rotation on purpose) |
+| `transforms.json` | `POST /jobs/{id}/scan_files` (field `files`) | as saved by the app (column-major matrices are detected), needs `unix_timestamp_us` per frame |
+| `lidar_frames/<idx>_<unix_us>.txt` | `POST /jobs/{id}/scan_files` (field `files`, 20-50 per request) | file names must keep the `<idx>_<unix_us>` pattern: the timestamp syncs the LiDAR with the camera |
+
+Anything else is skipped and listed in the response's `skipped`.
+
+### 14.2 Flow
+
+```
+POST /jobs  {"name": "GS_20261123_140527", "training_mode": "external_lidar",
+             "lidar_config": {"train_gs": true}}                       -> job_id
+POST /jobs/{id}/upload        images, in batches
+POST /jobs/{id}/scan_files    transforms.json + LiDAR frames, in batches
+                              -> {"saved": {...}, "has_transforms": true, "total_lidar_frames": 45}
+POST /jobs/{id}/upload/complete                                        -> processing starts
+GET  /jobs/{id}                poll; config.outputs.lidar_pointcloud appears at ~45 %
+GET  /jobs/{id}/pointcloud     coloured cloud (.ply), ready before GS training ends
+GET  /jobs/{id}/lidar_report   calibration + quality numbers (JSON)
+GET  /jobs/{id}/model          GS model when status = completed (404 with train_gs=false)
+```
+
+`/upload/complete` answers 400 if `transforms.json` or the LiDAR frames are missing. A scan already copied to
+the server can be started without uploads: `POST /jobs` with `"dataset_path": "/data/datasets/<scan>"`.
+
+### 14.3 Progress
+
+| overall_progress | message (prefix "External LiDAR:") |
+|---|---|
+| 3 | reading the scan |
+| 8 / 14 / 20 | COLMAP feature extraction / matching / mapper |
+| 30 | camera poses and LiDAR calibration |
+| 45 | coloured point cloud ready (cloud downloadable) |
+| 50 | dataset ready -> Brush training 50-100 |
+| 100 | completed (with `train_gs: false` the job completes right after 45) |
+
+### 14.4 Output conventions
+
+- Cloud: binary PLY, `x y z` float + `red green blue` uchar, metres, the ARKit world of the scan (gravity +Y),
+  the same frame as the GS model. Points no camera saw are grey (128).
+- GS model: post-training floater/cluster filters are off by default in this mode (they removed white walls
+  and ceilings outside LiDAR coverage); the job's `config.brush` shows the values used.
+- Reference client: `tools/client/submit_lidar_scan.py <scan folder> --wait --out results/`.

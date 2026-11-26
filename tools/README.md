@@ -11,6 +11,7 @@ Server address for the client scripts: `--server http://<IP>:8080` or `export GS
 |---|---|---|
 | `client/video_to_frames.py` | your PC | video(s) -> JPEGs, the sharpest frame of every N-frame window; several videos with different prefixes can go into one job |
 | `client/submit_job.py` | your PC | `POST /jobs` with correctly placed top-level config blocks, uploads images in batches, `--dry-run` to preview the request |
+| `client/submit_lidar_scan.py` | your PC | external-LiDAR scan folder (images, transforms.json, lidar_frames) -> `external_lidar` job (upload or `--server-path`), `--wait --out` downloads the coloured cloud, report and GS model; `--cloud-only` |
 | `client/wait_for_job.py` | your PC | poll a job; `--preview` renders the flythrough; `--out` downloads video + model |
 | `server_diag/colmap_models.py` | the VM | sizes of the COLMAP sub-models the mapper has produced so far (from the journal) |
 | `server_diag/match_stats.py` | the VM | read-only quality check of a COLMAP `database.db` (verified pairs, inliers) |

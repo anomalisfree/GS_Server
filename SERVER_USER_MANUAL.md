@@ -191,6 +191,9 @@ curl -o my_scene.ply http://<SERVER>:8080/jobs/$JOB/model
 ### 4.1 Дерево решений
 
 ```
+Это скан Object Scanner с внешним лидаром (есть lidar_frames/)?
+└── ДА ──▶ external_lidar   (цветное облако лидара, затем GS; раздел 4.4)
+
 У вас есть ТОЧНЫЕ позы камер из другого источника
 (лидар / IMU / SLAM — например Leica BLK2GO)?
 │
@@ -216,6 +219,7 @@ curl -o my_scene.ply http://<SERVER>:8080/jobs/$JOB/model
 | `hybrid_colmap_pointcloud` | COLMAP оценивает сам | Фото + `points3d.ply` | да (`/upload` + `/pointcloud`) | полный (mapper) | после `/upload/complete` |
 | `pointcloud_only` | `transforms.json` датасета | `dataset_path` на сервере | **нет** — файлы уже на сервере | пропущен | сразу при создании (`auto_start=true`) |
 | `hybrid_known_poses` | `transforms.json` датасета (не пересчитываются*) | `dataset_path` на сервере | **нет** — файлы уже на сервере | только features + matching + triangulator | сразу при создании (`auto_start=true`) |
+| `external_lidar` | COLMAP в системе ARKit (ARKit, где COLMAP не справился) | скан Object Scanner с `lidar_frames/` | да (`/upload` + `/scan_files`) или `dataset_path` | полный SfM (свой прогон) | после `/upload/complete` или сразу при создании с `dataset_path` |
 
 \* кроме опционального селективного bundle adjustment — см. [§9.3](#93-colmap_config).
 
@@ -247,7 +251,39 @@ COLMAP (`feature_extractor` → matcher → `mapper` → `image_undistorter`) �
 Это единственный режим, где итог лучше, чем у любого из источников по отдельности, и
 где позы никогда «не уплывают».
 
-### 4.4 Обратная совместимость
+### 4.4 `external_lidar`: сканы Object Scanner с внешним лидаром
+
+Для сканов, снятых приложением с подключённым внешним лидаром (`images/`, `transforms.json` от ARKit,
+`lidar_frames/*.txt`). Сервер строит **цветное облако точек лидара** и, если `lidar_config.train_gs` не
+`false`, обучает на нём GS-модель. Шаги (`gs_server/external_lidar.py`):
+
+1. COLMAP SfM на копиях кадров без EXIF. Позы относятся к сохранённым горизонтальным пикселям, поэтому
+   EXIF-поворот JPEG везде игнорируется, а нормализация EXIF из фото-режимов пропускается.
+2. Позы: COLMAP, перенесённые в систему ARKit (метры, гравитация +Y) подгонкой подобия. Кадры, которые
+   COLMAP не зарегистрировал, получают позу ARKit плюс интерполированную поправку COLMAP−ARKit. Если
+   зарегистрировано меньше 30 % кадров, берутся позы ARKit как есть.
+3. Калибровка лидар→камера по самим данным: каждая точка ставится по позе камеры на момент её съёмки
+   (выпрямление развёртки), поворот крепления находится перебором по числу занятых вокселей, затем поворот,
+   плечо и сдвиг часов уточняются «точка-плоскость». Файл калибровки не нужен.
+4. Все точки лидара в мире, выбросы удалены, каждая точка окрашена средним цветом кадров, которые её видят
+   (с проверкой перекрытия по глубине и весом по расстоянию).
+5. `output/lidar_pointcloud.ply` + `output/lidar_report.json` (GET `/jobs/{id}/pointcloud`,
+   `/jobs/{id}/lidar_report`) — доступны примерно на 45 % прогресса, пока GS ещё может обучаться.
+6. GS (по умолчанию): датасет из выпрямленных кадров, точек лидара, видимых камерами, редких точек COLMAP и
+   масок пересвета пишется в `inputs/lidar_dataset`, на нём учится Brush. Фильтры «иголок» и кластеров после
+   обучения в этом режиме **по умолчанию выключены** (они удаляли крупные сплаты белых стен и потолка вне зоны
+   лидара: 27.1 → 13.9 дБ на GS_20261123); включаются ключами `floater_filter_enabled` /
+   `cluster_filter_enabled` в `brush_config`.
+
+Вход: `dataset_path` — папка скана на сервере (старт сразу при создании), либо загрузка: кадры в `/upload`,
+`transforms.json` и `.txt`-кадры лидара в `/scan_files`, затем `/upload/complete`. Параметры — раздел 9.5.
+Клиентский скрипт: `tools/client/submit_lidar_scan.py`.
+
+Замеры на production-сервере (26.11.2026): GS_20261123 (230 кадров, 45 кадров лидара): облако 1.38 млн точек,
+резкость 0.65 см, готово через 11.4 мин, GS-модель (1.29 млн сплатов) ещё через 31 мин, 27.7 дБ на обучающих кадрах;
+GS_20260805 (114 кадров, 111 кадров лидара, загрузка по HTTP, только облако): 2.33 млн точек, 1.52 см, облако через 17 мин.
+
+### 4.5 Обратная совместимость
 
 Если `training_mode` не указан, сервер выбирает его так: `skip_colmap=true` → `pointcloud_only`,
 иначе → `colmap_images`.
@@ -432,11 +468,14 @@ Upload    POST   /jobs/{id}/upload                   фото пачкой (по
           POST   /jobs/{id}/upload/complete          «загрузка закончена»
           POST   /jobs/{id}/pointcloud               points3d.ply целиком
           POST   /jobs/{id}/pointcloud/chunk         points3d.ply по частям
+          POST   /jobs/{id}/scan_files               external_lidar: transforms.json + lidar_frames/*.txt
 
 Download  GET    /jobs/{id}/model                    итоговая модель (.ply)
           GET    /jobs/{id}/model/info               метаданные модели
           GET    /jobs/{id}/exports                  все экспорты .ply
           GET    /jobs/{id}/exports/{filename}       конкретный экспорт
+          GET    /jobs/{id}/pointcloud               external_lidar: цветное облако лидара (.ply)
+          GET    /jobs/{id}/lidar_report             external_lidar: калибровка и метрики качества (JSON)
 
 Preview   POST   /jobs/{id}/preview                  запустить рендер видео
           GET    /jobs/{id}/preview                  статус рендера
@@ -1004,6 +1043,32 @@ ws.onmessage = (e) => {
 | `person_mask_dilate_px` | 25 | Раздувание маски человека (px), чтобы закрыть ореол и тень |
 
 ---
+
+### 9.5 `lidar_config`
+
+Только для `external_lidar` (поле верхнего уровня в `POST /jobs`).
+
+| Ключ | По умолчанию | Описание |
+|---|---|---|
+| `train_gs` | `true` | `false`: задача завершается после цветного облака (GS-модели нет, `/model` отвечает 404) |
+| `init_points` | `"seen"` | Инициализация GS: точки лидара, которые видел хотя бы один кадр; `"all"` — все точки, невидимые окрашены по 8 соседям (GS_20260805: +0.2 дБ при вдвое большем файле) |
+| `min_range_m` / `max_range_m` | 0.3 / нет | Ограничение дальности лидара (м) |
+| `rotation_samples` | 30000 | Сетка глобального поиска поворота крепления |
+| `sweep_s_candidates` | [0.3, 0.46, 0.6] | Длительности развёртки лидара для выпрямления |
+| `offset_s_candidates` | [-0.2 … 0.2] | Сдвиги часов лидара (затем уточняются) |
+| `sift_max_features` | 8192 | Признаков SIFT на кадр в COLMAP |
+| `min_registered_fraction` | 0.3 | Ниже этой доли зарегистрированных кадров берутся позы ARKit |
+| `sor_k` / `sor_std_ratio` | 16 / 2.5 | Удаление статистических выбросов из облака |
+| `colmap_min_track_length` | 3 | Какие точки COLMAP добавляются к инициализации GS |
+
+Для шага SfM действуют `colmap_config.matcher_type` (по умолчанию exhaustive до 400 кадров, дальше
+sequential), `max_image_size`, `use_gpu`; для датасета GS — `hybrid_config.overexposure_mask_enabled` и
+`init_scale_clamp_enabled`.
+
+`lidar_report.json`: число кадров и кадров лидара, доля съёмки, покрытая лидаром, источник поз и согласие
+COLMAP с ARKit (см, градусы), матрица лидар→камера, плечо, сдвиг часов и длительность развёртки, резкость
+облака с выпрямлением и без (медиана и p90 расстояния от точки до поверхности соседних кадров), число точек и
+доля окрашенных по фото.
 
 ## 10. Постобработка: фильтры плавающих артефактов
 

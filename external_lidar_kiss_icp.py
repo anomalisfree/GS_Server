@@ -24,6 +24,10 @@ between two full 3D trajectories, not nearest-neighbor matching against a sparse
 non-uniformly-covered COLMAP point cloud.
 
 Run on the server (not Windows) because kiss-icp only ships manylinux wheels.
+
+Frames are converted by external_lidar_to_pointcloud.parse_lidar_frame, which uses the
+elevation convention for theta since 2026-11-24 (the earlier colatitude formula curved every
+frame, so lidar_calibrated_v3 outputs made before that date are wrong and need a re-run).
 """
 import sys
 import json
@@ -49,7 +53,10 @@ def run_kiss_icp_odometry(frame_local_xyz: list, max_range: float, voxel_size: f
     cfg = KISSConfig()
     cfg.data.max_range = max_range
     cfg.data.min_range = 0.0
-    cfg.data.deskew = False  # no per-point timestamps available within a frame
+    # The files carry no per-point timestamps, but points are in scan order, so the index
+    # is a usable time proxy (a 0.3 s sweep ending at the file timestamp fitted best on
+    # GS_20261123_140527). Not wired in here: deskew stays off.
+    cfg.data.deskew = False
     cfg.mapping.voxel_size = voxel_size
     icp = KissICP(cfg)
 
