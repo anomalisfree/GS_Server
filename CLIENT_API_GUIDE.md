@@ -573,6 +573,9 @@ Nerfstudio (`transforms.json`, `points3d.ply`, плоская папка `images
 | `init_points` | `"seen"` | старт GS: точки лидара, которые видела хоть одна камера; `"all"` — все точки (невидимые окрашены по соседям): +0.2 дБ при вдвое большем файле модели |
 | `min_range_m` / `max_range_m` | 0.3 / нет | отсечь слишком близкие / далёкие точки лидара, м |
 | `min_registered_fraction` | 0.3 | если COLMAP зарегистрировал меньшую долю кадров, берутся позы ARKit |
+| `max_init_points` | 3 000 000 | предел стартового облака GS (прореживание по вокселям); больше ~11.9 млн точек Brush не принимает вовсе (`BufferTooBig`) |
+| `calib_max_frames` | 80 | калибровка по стольким равномерно взятым кадрам лидара; в облако идут все кадры |
+| `colmap_max_rotation_deg`, `colmap_max_centre_m`, `colmap_max_focal_ratio_error` | 5 / 0.25 / 0.15 | если COLMAP явно расходится с ARKit или его фокусные расстояния неправдоподобны, берутся позы ARKit (видно в отчёте: `poses.pose_source`) |
 | `rotation_samples`, `sweep_s_candidates`, `offset_s_candidates`, `sift_max_features`, `sor_k`, `sor_std_ratio`, `colmap_min_track_length` | см. SERVER_USER_MANUAL 9.5 | тонкая настройка калибровки; обычно не трогать |
 
 ---

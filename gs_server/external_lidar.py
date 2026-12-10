@@ -81,6 +81,17 @@ DEFAULTS = {
     "sor_k": 16,
     "sor_std_ratio": 2.5,
     "colmap_min_track_length": 3,
+    # GS start cloud cap: Brush keeps each splat attribute in one GPU buffer and the SH coefficients
+    # (45 floats a splat) hit wgpu's ~2 GB buffer limit at ~11.9 M splats (BufferTooBig on a 578-frame
+    # scan with init_points "all"); a few million well-spread points train as well and much faster.
+    "max_init_points": 3_000_000,
+    # calibration uses at most this many LiDAR frames, evenly spaced (all frames are still placed);
+    # 580 frames took 42 min on the VM
+    "calib_max_frames": 80,
+    # a COLMAP model is used only if it agrees with ARKit (median after the similarity fit)
+    "colmap_max_rotation_deg": 5.0,
+    "colmap_max_centre_m": 0.25,
+    "colmap_max_focal_ratio_error": 0.15,   # |fx_colmap/fx_arkit - 1| and |fy/fx - 1| above this -> reject
 }
 
 
@@ -214,7 +225,8 @@ def umeyama(src: np.ndarray, dst: np.ndarray):
     return s, R, mu_d - s * R @ mu_s
 
 
-def fuse_poses(scan: dict, colmap_c2w: dict, min_fraction: float):
+def fuse_poses(scan: dict, colmap_c2w: dict, min_fraction: float, max_rot_deg: float = 5.0,
+               max_centre_m: float = 0.25):
     """Returns (poses (N,4,4) NeRF axes in the ARKit world, source per frame, sim3 or None, stats)."""
     names, M, t = scan["names"], scan["M"], scan["t"]
     common = [n for n in names if n in colmap_c2w]
@@ -240,6 +252,13 @@ def fuse_poses(scan: dict, colmap_c2w: dict, min_fraction: float):
         known[n] = m
         rot_err.append(np.degrees((Rotation.from_matrix(m[:3, :3]) *
                                    Rotation.from_matrix(M[names.index(n)][:3, :3]).inv()).magnitude()))
+    agree = {"centre_cm_median": float(np.median(res) * 100), "rotation_deg_median": float(np.median(rot_err))}
+    # centre tolerance grows with the scene (ARKit drifts over long walks); the rotation test is the sharp one
+    centre_tol = max(max_centre_m, 0.02 * float(np.ptp(A, axis=0).max()))
+    if np.median(rot_err) > max_rot_deg or np.median(res) > centre_tol:
+        # e.g. GS_20261203_140024: half the frames registered into a mirrored model, 163 deg off ARKit
+        stats.update({"pose_source": "arkit (COLMAP model disagrees with ARKit)", "colmap_vs_arkit_rejected": agree})
+        return M.copy(), ["arkit"] * len(names), None, stats
     idx_known = np.array([i for i, n in enumerate(names) if n in known])
     corr = {i: known[names[i]] @ np.linalg.inv(M[i]) for i in idx_known}
     out, src = [], []
@@ -378,7 +397,14 @@ def refine(frames, lts, traj, RX0, tX0, delta0, dur, iters=5, fit_delta=True):
 
 
 def calibrate(lidar_frames, lts, traj, opts, log=print):
-    """lidar_frames: list of (points, u) with u = position in the full sweep (0..1)."""
+    """lidar_frames: list of (points, u) with u = position in the full sweep (0..1). Uses at most
+    opts["calib_max_frames"] evenly spaced frames (the mount and clock are the same in all of them)."""
+    n_max = int(opts.get("calib_max_frames") or len(lidar_frames))
+    if len(lidar_frames) > n_max:
+        pick = np.unique(np.linspace(0, len(lidar_frames) - 1, n_max).round().astype(int))
+        lidar_frames = [lidar_frames[i] for i in pick]
+        lts = lts[pick]
+        log(f"calibration on {len(pick)} of the LiDAR frames")
     sub = []
     rng = np.random.default_rng(0)
     for p, u in lidar_frames:
@@ -505,7 +531,19 @@ def build_cloud(scan: dict, images_dir: Path, colmap_txt: Optional[Path], work: 
             colmap_cam = max(cams.values(), key=lambda c: c[1] * c[2])
             if len(cams) > 1:
                 log(f"warning: {len(cams)} COLMAP cameras, using one for undistortion")
-    poses, src, sim3, pstats = fuse_poses(scan, colmap_c2w, opts["min_registered_fraction"])
+    focal_note = None
+    if colmap_cam is not None:
+        fx, fy = colmap_cam[3][0], colmap_cam[3][1] if colmap_cam[0] in ("OPENCV", "PINHOLE", "FULL_OPENCV") else colmap_cam[3][0]
+        tol = float(opts["colmap_max_focal_ratio_error"])
+        if abs(fx / scan["intr"]["fl_x"] - 1) > tol or abs(fy / fx - 1) > tol:
+            focal_note = {"colmap_fx": float(fx), "colmap_fy": float(fy), "arkit_fx": scan["intr"]["fl_x"]}
+            log(f"COLMAP intrinsics rejected (fx {fx:.0f}, fy {fy:.0f} vs ARKit {scan['intr']['fl_x']:.0f}): using ARKit poses")
+            colmap_c2w, colmap_cam = {}, None
+    poses, src, sim3, pstats = fuse_poses(scan, colmap_c2w, opts["min_registered_fraction"],
+                                          float(opts["colmap_max_rotation_deg"]), float(opts["colmap_max_centre_m"]))
+    if focal_note:
+        pstats["pose_source"] = "arkit (COLMAP intrinsics implausible)"
+        pstats["colmap_intrinsics_rejected"] = focal_note
     report["poses"] = pstats
     if sim3 is None:
         colmap_cam = None  # COLMAP's intrinsics belong to a model we are not using
@@ -589,6 +627,11 @@ def init_cloud(res: dict, colmap_txt: Optional[Path], opts: dict, hybrid_opts: d
         inb = np.all((cxyz >= lo - mg) & (cxyz <= hi + mg), axis=1)
         cxyz, crgb = cxyz[inb], crgb[inb]
     n_lidar = len(L)
+    cap = int(opts.get("max_init_points") or 0)
+    if cap and len(L) + len(cxyz) > cap:
+        keep = voxel_thin(L, max(cap - len(cxyz), cap // 2))
+        L, LC = L[keep], LC[keep]
+    n_lidar_capped = len(L)
     if len(cxyz) and len(L):
         spacing = float(cKDTree(L).query(L[:: max(1, len(L) // 200000)], k=2, workers=-1)[0][:, 1].mean())
         d, _ = cKDTree(cxyz).query(L, k=1, workers=-1)
@@ -599,8 +642,30 @@ def init_cloud(res: dict, colmap_txt: Optional[Path], opts: dict, hybrid_opts: d
     scales = None
     if hybrid_opts.get("init_scale_clamp_enabled", True):
         scales = _compute_density_clamped_log_scales(X, hybrid_opts.get("init_scale_clamp_percentile", 90.0))
-    return X, XC, scales, {"lidar_points": int(n_lidar), "lidar_points_kept": int(len(L)), "colmap_points": int(len(cxyz)),
-                           "total": int(len(X))}
+    return X, XC, scales, {"lidar_points": int(n_lidar), "lidar_points_after_cap": int(n_lidar_capped),
+                           "lidar_points_kept": int(len(L)), "colmap_points": int(len(cxyz)), "total": int(len(X))}
+
+
+def voxel_thin(xyz: np.ndarray, target: int) -> np.ndarray:
+    """Indices of at most `target` points, one per voxel, with the voxel size found by bisection: keeps
+    even coverage (dense patches lose points, sparse ones keep theirs), unlike a random subsample."""
+    if len(xyz) <= target:
+        return np.arange(len(xyz))
+    lo_v, hi_v = 1e-4, float(np.ptp(xyz, axis=0).max()) or 1.0
+    best = None
+    for _ in range(30):
+        v = (lo_v * hi_v) ** 0.5
+        key = np.floor((xyz - xyz.min(0)) / v).astype(np.int64)
+        _, first = np.unique(key[:, 0] * 2_097_152 * 2_097_152 + key[:, 1] * 2_097_152 + key[:, 2], return_index=True)
+        if len(first) > target:
+            lo_v = v
+        else:
+            hi_v, best = v, first
+            if len(first) > 0.95 * target:
+                break
+    if best is None:
+        best = np.random.default_rng(0).choice(len(xyz), target, replace=False)
+    return np.sort(best)
 
 
 # ── Server glue ──────────────────────────────────────────────────────────────

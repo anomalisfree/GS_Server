@@ -155,7 +155,10 @@ class CreateJobRequest(BaseModel):
             "init_points ('seen' = LiDAR points a camera saw, default; 'all' = every LiDAR point, unseen ones "
             "coloured from their neighbours), min_range_m (0.3), max_range_m (none), rotation_samples (30000), "
             "sweep_s_candidates, offset_s_candidates, sift_max_features (8192), min_registered_fraction (0.3), "
-            "sor_k (16), sor_std_ratio (2.5), colmap_min_track_length (3)"
+            "sor_k (16), sor_std_ratio (2.5), colmap_min_track_length (3), max_init_points (3000000: GS start "
+            "cloud cap, Brush cannot take ~12 M), calib_max_frames (80), colmap_max_rotation_deg (5), "
+            "colmap_max_centre_m (0.25), colmap_max_focal_ratio_error (0.15): a COLMAP model that disagrees "
+            "with ARKit is replaced by the ARKit poses"
         )
     )
     pointcloud_path: Optional[str] = Field(

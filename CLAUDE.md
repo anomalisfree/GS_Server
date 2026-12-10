@@ -229,6 +229,10 @@ not have them. Notes:
   (`SiftExtraction.use_gpu` on the VM's 3.10, `FeatureExtraction.use_gpu` from 3.12) - detected at run time.
   Tests: `python tests/test_external_lidar.py` (synthetic room, recovers the mount to <1 deg). Client:
   `tools/client/submit_lidar_scan.py`.
+  Limits added 2026-12-10: Brush aborts with `BufferTooBig` once one splat attribute buffer passes wgpu's ~2 GB
+  (the 45-float SH buffer at ~11.9 M splats), so the GS start cloud is capped (`lidar_config.max_init_points`,
+  3 M, voxel thinning); calibration uses at most `calib_max_frames` (80) LiDAR frames; a COLMAP model that
+  disagrees with ARKit (median > 5 deg) or has implausible focals is replaced by the ARKit poses.
 
 ## Known open issues (not yet solved)
 

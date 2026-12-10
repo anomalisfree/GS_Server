@@ -1061,6 +1061,10 @@ For `external_lidar` only (top-level field of `POST /jobs`).
 | `min_registered_fraction` | 0.3 | below this share of COLMAP-registered frames, ARKit poses are used |
 | `sor_k` / `sor_std_ratio` | 16 / 2.5 | statistical outlier removal of the LiDAR cloud |
 | `colmap_min_track_length` | 3 | COLMAP sparse points added to the GS initialisation |
+| `max_init_points` | 3 000 000 | cap on the GS start cloud, thinned voxel by voxel so coverage stays even. Brush keeps each splat attribute in one GPU buffer: at ~11.9 M points the SH buffer passes wgpu's ~2 GB limit and Brush aborts with `BufferTooBig` (a 578-frame scan with `init_points: "all"`, 2026-12-10) |
+| `calib_max_frames` | 80 | calibration uses at most this many evenly spaced LiDAR frames; all frames are still placed in the cloud (580 frames took 42 min on the VM) |
+| `colmap_max_rotation_deg` / `colmap_max_centre_m` | 5 / 0.25 | a COLMAP model whose cameras disagree with ARKit by more than this (median after the similarity fit; the centre tolerance grows to 2 % of the scene size) is dropped and the ARKit poses are used (GS_20261203_140024: half the frames in a mirrored model, 163 deg off) |
+| `colmap_max_focal_ratio_error` | 0.15 | the same when COLMAP's focal lengths are implausible (fx vs ARKit's, fy vs fx) |
 
 `colmap_config.matcher_type` (default: exhaustive up to 400 frames, sequential above), `max_image_size`
 and `use_gpu` apply to the SfM step; `hybrid_config.overexposure_mask_enabled` / `init_scale_clamp_enabled`

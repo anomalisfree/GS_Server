@@ -89,6 +89,33 @@ def test_calibration_recovers_mount():
     assert cal["sharpness_cm"][0] < cal["sharpness_no_deskew_cm"][0], "deskew should make the cloud sharper"
 
 
+def test_voxel_thin_caps_and_keeps_coverage():
+    rng = np.random.default_rng(5)
+    dense = rng.uniform(0, 1, (200_000, 3))              # a dense 1 m cube
+    sparse = rng.uniform(5, 15, (2_000, 3))              # a sparse far region
+    xyz = np.vstack([dense, sparse])
+    keep = el.voxel_thin(xyz, 20_000)
+    assert 0.8 * 20_000 <= len(keep) <= 20_000, len(keep)
+    assert (keep >= len(dense)).sum() > 0.9 * len(sparse), "sparse areas must keep their points"
+
+
+def test_colmap_disagreeing_with_arkit_is_rejected():
+    ts = np.linspace(0, 20, 41)
+    M = np.array([camera_pose(t) for t in ts])
+    scan = {"names": [f"f{i}.jpg" for i in range(len(ts))], "M": M, "t": ts}
+    flip = np.diag([1.0, -1.0, -1.0, 1.0])
+    good = {n: m @ flip for n, m in zip(scan["names"], M)}          # COLMAP = ARKit (OpenCV axes)
+    poses, src, sim3, st = el.fuse_poses(scan, good, 0.3)
+    assert sim3 is not None and st["pose_source"].startswith("colmap"), st
+    bad = {}
+    for n, m in zip(scan["names"], M):                                 # cameras turned 160 deg: mirrored model
+        b = m @ flip
+        b[:3, :3] = b[:3, :3] @ Rotation.from_euler("y", 160, degrees=True).as_matrix()
+        bad[n] = b
+    poses, src, sim3, st = el.fuse_poses(scan, bad, 0.3)
+    assert sim3 is None and "disagrees" in st["pose_source"], st
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
