@@ -87,6 +87,13 @@ def test_calibration_recovers_mount():
     assert err < 1.0, f"rotation error {err:.2f} deg"
     assert cal["sharpness_cm"][0] < 1.0, cal["sharpness_cm"]
     assert cal["sharpness_cm"][0] < cal["sharpness_no_deskew_cm"][0], "deskew should make the cloud sharper"
+    assert cal["frames_fitted"] == cal["frames_scored"] == len(lts)
+    # fit on a subset, score on every frame
+    cal = el.calibrate(frames, lts, traj, dict(opts, calib_max_frames=20), log=lambda *a: None)
+    err = np.degrees(Rotation.from_matrix(cal["RX"] @ RX.T).magnitude())
+    assert err < 1.0, f"rotation error {err:.2f} deg on 20 frames"
+    assert (cal["frames_fitted"], cal["frames_scored"]) == (20, len(lts)), cal
+    assert cal["sharpness_cm"][0] < 1.0, cal["sharpness_cm"]
 
 
 def test_voxel_thin_caps_and_keeps_coverage():

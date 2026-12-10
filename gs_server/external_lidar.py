@@ -397,21 +397,25 @@ def refine(frames, lts, traj, RX0, tX0, delta0, dur, iters=5, fit_delta=True):
 
 
 def calibrate(lidar_frames, lts, traj, opts, log=print):
-    """lidar_frames: list of (points, u) with u = position in the full sweep (0..1). Uses at most
-    opts["calib_max_frames"] evenly spaced frames (the mount and clock are the same in all of them)."""
-    n_max = int(opts.get("calib_max_frames") or len(lidar_frames))
-    if len(lidar_frames) > n_max:
-        pick = np.unique(np.linspace(0, len(lidar_frames) - 1, n_max).round().astype(int))
-        lidar_frames = [lidar_frames[i] for i in pick]
-        lts = lts[pick]
-        log(f"calibration on {len(pick)} of the LiDAR frames")
-    sub = []
+    """lidar_frames: list of (points, u) with u = position in the full sweep (0..1). Fits on at most
+    opts["calib_max_frames"] evenly spaced frames (the mount and clock are the same in all of them) and
+    reports the sharpness on all frames: on a sparse subset fewer, far-apart frames overlap, which reads
+    about twice as high (job c53ef32c: 3.15 cm on 80 frames, 1.64 cm on all 580 for the same calibration)."""
+    every = []
     rng = np.random.default_rng(0)
     for p, u in lidar_frames:
         if len(p) > 3000:
             i = np.sort(rng.choice(len(p), 3000, replace=False))
             p, u = p[i], u[i]
-        sub.append((p, u))
+        every.append((p, u))
+    lts_all = lts
+    sub = every
+    n_max = int(opts.get("calib_max_frames") or len(every))
+    if len(every) > n_max:
+        pick = np.unique(np.linspace(0, len(every) - 1, n_max).round().astype(int))
+        sub = [every[i] for i in pick]
+        lts = lts[pick]
+        log(f"calibration on {len(pick)} of the LiDAR frames")
     t0 = time.time()
     RX0, scores = search_rotation(sub, lts, traj, 0.46, 0.0, int(opts["rotation_samples"]))
     # the global grid is ~8 deg apart and point-to-plane refinement converges poorly from there, so
@@ -428,11 +432,13 @@ def calibrate(lidar_frames, lts, traj, opts, log=print):
                 best = (sh, dur, delta, RX, tX)
     sh, dur, delta, RX, tX = best
     RX, tX, delta = refine(sub, lts, traj, RX, tX, delta, dur, iters=5, fit_delta=True)
-    sh = sharpness(sub, lts, traj, RX, tX, delta, dur)
-    sh0 = sharpness(sub, lts, traj, RX, tX, delta, 0.0)
-    log(f"calibration: sweep {dur} s, offset {delta:+.3f} s, sharpness {sh[0]:.2f} cm (no deskew {sh0[0]:.2f})")
+    sh = sharpness(every, lts_all, traj, RX, tX, delta, dur)
+    sh0 = sharpness(every, lts_all, traj, RX, tX, delta, 0.0)
+    log(f"calibration: sweep {dur} s, offset {delta:+.3f} s, sharpness {sh[0]:.2f} cm on all {len(every)} frames "
+        f"(no deskew {sh0[0]:.2f})")
     return {"RX": RX, "tX": tX, "delta": delta, "dur": dur, "sharpness_cm": sh, "sharpness_no_deskew_cm": sh0,
-            "search_best_voxels": float(scores[0]), "search_median_voxels": float(np.median(scores))}
+            "search_best_voxels": float(scores[0]), "search_median_voxels": float(np.median(scores)),
+            "frames_fitted": len(sub), "frames_scored": len(every)}
 
 
 # ── Cloud, colour ────────────────────────────────────────────────────────────
@@ -579,6 +585,7 @@ def build_cloud(scan: dict, images_dir: Path, colmap_txt: Optional[Path], work: 
         "sharpness_without_deskew_cm": {"median": round(cal["sharpness_no_deskew_cm"][0], 3),
                                         "p90": round(cal["sharpness_no_deskew_cm"][1], 3)},
         "rotation_search_voxels": {"best": cal["search_best_voxels"], "median": cal["search_median_voxels"]},
+        "frames_fitted": cal["frames_fitted"], "sharpness_frames": cal["frames_scored"],
         "matrix_lidar_to_camera": np.vstack([np.hstack([cal["RX"], cal["tX"][:, None]]), [0, 0, 0, 1]]).tolist(),
     }
     full = place(frames, lts, traj, cal["RX"], cal["tX"], cal["delta"], cal["dur"])

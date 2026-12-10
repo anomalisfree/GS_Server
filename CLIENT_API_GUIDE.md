@@ -607,7 +607,7 @@ CloudCompare, MeshLab, Open3D, Blender и т. п.
 | `poses.pose_source` | `colmap in the ARKit frame` или `arkit (...)`, если COLMAP не справился |
 | `poses.colmap_registered`, `frames_filled_from_arkit` | сколько кадров зарегистрировал COLMAP, скольким досталась поза ARKit с поправкой |
 | `poses.colmap_vs_arkit_centre_cm`, `..._rotation_deg` | насколько расходятся COLMAP и ARKit (норма: единицы см, < 2°) |
-| `calibration.sharpness_cm.median` | **главная метрика качества облака**: расстояние от точки до поверхности соседних кадров. Норма 0.5–2 см; больше 3 см — облако «двоится» |
+| `calibration.sharpness_cm.median` | **главная метрика качества облака**: расстояние от точки до поверхности соседних кадров. Норма 0.5–2 см; больше 3 см — облако «двоится». Считается по всем кадрам лидара (в отчётах до вечера 10.12.2026 — только по кадрам калибровки, на длинных сканах примерно вдвое выше) |
 | `calibration.sharpness_without_deskew_cm` | то же без учёта движения во время развёртки (для сравнения) |
 | `calibration.matrix_lidar_to_camera`, `lever_arm_cm`, `clock_offset_s`, `sweep_s` | найденная калибровка крепления и времени |
 | `points.after_outlier_removal`, `seen_by_a_frame_pct` | точек в облаке, доля окрашенных по фото |

@@ -1073,7 +1073,9 @@ apply to the GS dataset.
 `lidar_report.json` holds: frames and LiDAR frames used, LiDAR time coverage of the capture, pose source and
 COLMAP-vs-ARKit agreement (cm, deg), the LiDAR->camera matrix, lever arm, clock offset and sweep, cloud
 sharpness with and without deskew (median / p90 distance from a point to the surface of the other frames'
-points), point counts and the share coloured from the photos.
+points, scored on all LiDAR frames; the calibration itself is fitted on `frames_fitted` of them), point counts
+and the share coloured from the photos. Reports written before the evening of 2026-12-10 scored the sharpness on the
+fit subset only, which reads about twice as high on long scans (job c53ef32c: 3.15 cm on 80 frames, 1.64 cm on all 580).
 
 ## 10. Post-processing: floater filters
 
